@@ -1,0 +1,24 @@
+[Unit]
+Description=hookbucket — bucketed webhook catcher
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/hookbucket
+ExecStart=/usr/bin/python3 /opt/hookbucket/hookbucket.py
+Restart=always
+RestartSec=2
+User=root
+Environment=WH_HOST=0.0.0.0
+Environment=WH_PORT=28741
+Environment=WH_DATA=/opt/hookbucket/data
+Environment=WH_MAX_KEEP=500
+Environment=WH_RETENTION_DAYS=7
+Environment=WH_CLEAN_INTERVAL_SEC=3600
+Environment=WH_BAN_THRESHOLD=5
+Environment=WH_BAN_MINUTES=15
+Environment=WH_VIEW_USER=admin
+Environment=WH_VIEW_PASS=change-me
+
+[Install]
+WantedBy=multi-user.target
