@@ -19,6 +19,8 @@ Environment=WH_BAN_THRESHOLD=5
 Environment=WH_BAN_MINUTES=15
 Environment=WH_VIEW_USER=admin
 Environment=WH_VIEW_PASS=change-me
+# Optional: async signed forwards — see hookbucket-forward.service.example
+# Environment=FORWARD_CONFIG_PATH=/opt/hookbucket/forward.json
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+{
+  "buckets": {
+    "my-bucket-slug": {
+      "targets": [
+        {
+          "url": "https://example.com/webhooks/hookbucket",
+          "secret_file": "/opt/hookbucket/secrets/my-bucket.secret",
+          "enabled": true,
+          "signing_mode": "stripe_v1",
+          "signature_header": "X-HookBucket-Signature",
+          "timeout_seconds": 8,
+          "connect_timeout_seconds": 3,
+          "retry_delay_seconds": 0.5,
+          "methods": ["GET", "POST", "PUT", "PATCH", "DELETE"]
+        }
+      ]
+    },
+    "other-slug": [
+      {
+        "url": "https://api.example.org/hooks/ingest",
+        "secret": "inline-dev-secret-only",
+        "enabled": true
+      }
+    ]
+  }
+}
