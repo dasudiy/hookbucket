@@ -1,0 +1,6 @@
+# Optional systemd drop-in for async signed forwarding.
+# Install: sudo cp hookbucket-forward.service.example /etc/systemd/system/hookbucket.service.d/forward.conf
+#          sudo systemctl daemon-reload && sudo systemctl restart hookbucket
+
+[Service]
+Environment=FORWARD_CONFIG_PATH=/opt/hookbucket/forward.json

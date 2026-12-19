@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
+import hashlib
 import hmac
+import http.client
 import json
 import os
 import random
 import re
 import signal
+import socket
 import string
 import sys
 import threading
@@ -19,12 +23,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 HOST = os.environ.get("WH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("WH_PORT", "28741"))
-DATA_DIR = Path(os.environ.get("WH_DATA", "/opt/webhook-catcher/data"))
+_DATA_DEFAULT = Path(__file__).resolve().parent / "data"
+DATA_DIR = Path(os.environ.get("WH_DATA", str(_DATA_DEFAULT)))
 MAX_KEEP = int(os.environ.get("WH_MAX_KEEP", "500"))
 RETENTION_DAYS = int(os.environ.get("WH_RETENTION_DAYS", "7"))
 CLEAN_INTERVAL_SEC = int(os.environ.get("WH_CLEAN_INTERVAL_SEC", "3600"))
@@ -33,6 +38,11 @@ VIEW_PASS = os.environ.get("WH_VIEW_PASS", "")
 BAN_THRESHOLD = int(os.environ.get("WH_BAN_THRESHOLD", "5"))
 BAN_MINUTES = int(os.environ.get("WH_BAN_MINUTES", "15"))
 FORWARD_TIMEOUT = int(os.environ.get("WH_FORWARD_TIMEOUT", "30"))
+FORWARD_CONFIG_PATH = Path(
+    os.environ.get("FORWARD_CONFIG_PATH")
+    or os.environ.get("WH_FORWARD_CONFIG")
+    or str(Path(__file__).resolve().parent / "forward.json")
+)
 
 BUCKETS_FILE = DATA_DIR / "buckets.json"
 BANS_FILE = DATA_DIR / "bans.json"
@@ -47,6 +57,16 @@ _stop = threading.Event()
 _failures: dict[str, list[float]] = {}
 # ip -> ban_until epoch
 _bans: dict[str, float] = {}
+# slug -> list of normalized in-memory forward targets (secrets resolved, never logged)
+_forward_targets: dict[str, list[dict[str, Any]]] = {}
+_forward_cfg_mtime: float | None = None
+_forward_cfg_lock = threading.Lock()
+_forward_pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="hb-fwd")
+
+SENSITIVE_QUERY_KEYS = {
+    "code", "access_token", "id_token", "refresh_token", "password",
+    "secret", "token", "authorization", "client_secret",
+}
 
 SLUG_RE = re.compile(r"^[a-zA-Z0-9_-]{2,64}$")
 HOP_BY_HOP = {
@@ -299,6 +319,382 @@ def forward_request(method: str, forward_url: str, headers: dict, body: bytes) -
         return 502, {"Content-Type": "text/plain; charset=utf-8"}, f"forward failed: {e}".encode()
 
 
+def _strip_secret_bytes(data: bytes) -> str:
+    if data.endswith(b"\r\n"):
+        data = data[:-2]
+    elif data.endswith(b"\n") or data.endswith(b"\r"):
+        data = data[:-1]
+    return data.decode("utf-8")
+
+
+def _read_secret_file(path: Path) -> str:
+    return _strip_secret_bytes(path.read_bytes())
+
+
+def normalize_query(qs: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not isinstance(qs, dict):
+        return out
+    for key, value in qs.items():
+        if isinstance(value, list):
+            out[str(key)] = value[0] if len(value) == 1 else value
+        else:
+            out[str(key)] = value
+    return out
+
+
+def redact_query_string(query: str) -> str:
+    if not query:
+        return query
+    qs = parse_qs(query, keep_blank_values=True)
+    redacted: dict[str, list[str]] = {}
+    for key, values in qs.items():
+        if key.lower() in SENSITIVE_QUERY_KEYS:
+            redacted[key] = ["***"] * len(values)
+        else:
+            redacted[key] = values
+    return urlencode(redacted, doseq=True)
+
+
+def redact_url_or_path(value: str) -> str:
+    if not value or "?" not in value:
+        return value
+    parsed = urlparse(value)
+    if not parsed.query:
+        return value
+    return urlunparse((
+        parsed.scheme, parsed.netloc, parsed.path, parsed.params,
+        redact_query_string(parsed.query), parsed.fragment,
+    ))
+
+
+_SENSITIVE_QS_RE = re.compile(
+    r"(?i)(^|[?&])("
+    + "|".join(re.escape(k) for k in sorted(SENSITIVE_QUERY_KEYS))
+    + r')=([^&\s"]*)'
+)
+
+
+def redact_query_in_text(value: str) -> str:
+    if not value:
+        return value
+    return _SENSITIVE_QS_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}=***", value)
+
+
+def target_host_label(url: str) -> str:
+    parsed = urlparse(url)
+    host = parsed.hostname or "unknown"
+    if parsed.port:
+        return f"{host}:{parsed.port}"
+    return host
+
+
+def _load_forward_config_unlocked() -> dict[str, list[dict[str, Any]]]:
+    path = FORWARD_CONFIG_PATH
+    if not path.is_file():
+        return {}
+    with path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    buckets = raw.get("buckets") if isinstance(raw, dict) else raw
+    if not isinstance(buckets, dict):
+        sys.stderr.write("forward-config: top-level buckets must be an object\n")
+        return {}
+    loaded: dict[str, list[dict[str, Any]]] = {}
+    enabled_count = 0
+    skipped = 0
+    for slug, spec in buckets.items():
+        if isinstance(spec, list):
+            items = spec
+        elif isinstance(spec, dict):
+            if "url" in spec:
+                items = [spec]
+            else:
+                items = spec.get("targets") or []
+        else:
+            sys.stderr.write(f"forward-config: skip bucket={slug} (invalid entry)\n")
+            skipped += 1
+            continue
+        targets: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                sys.stderr.write(f"forward-config: skip bucket={slug} idx={idx} (not an object)\n")
+                skipped += 1
+                continue
+            enabled = item.get("enabled", True)
+            if enabled is False:
+                continue
+            url = (item.get("url") or "").strip()
+            if not url.startswith(("http://", "https://")):
+                sys.stderr.write(f"forward-config: skip bucket={slug} idx={idx} (url must be http(s))\n")
+                skipped += 1
+                continue
+            secret = ""
+            secret_file = (item.get("secret_file") or "").strip()
+            try:
+                if secret_file:
+                    secret = _read_secret_file(Path(secret_file))
+                elif item.get("secret"):
+                    secret = str(item.get("secret"))
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(
+                    f"forward-config: skip bucket={slug} idx={idx} "
+                    f"(failed reading secret_file: {type(exc).__name__})\n"
+                )
+                skipped += 1
+                continue
+            if not secret:
+                sys.stderr.write(f"forward-config: skip bucket={slug} idx={idx} (missing secret)\n")
+                skipped += 1
+                continue
+            methods = item.get("methods")
+            method_set = None
+            if methods:
+                method_set = {str(m).upper() for m in methods}
+            signing_mode = (item.get("signing_mode") or "stripe_v1").strip()
+            if signing_mode != "stripe_v1":
+                sys.stderr.write(
+                    f"forward-config: skip bucket={slug} idx={idx} "
+                    f"(unsupported signing_mode)\n"
+                )
+                skipped += 1
+                continue
+            targets.append({
+                "url": url,
+                "secret": secret,
+                "signature_header": (item.get("signature_header") or "X-HookBucket-Signature").strip()
+                or "X-HookBucket-Signature",
+                "signing_mode": signing_mode,
+                "timeout_seconds": float(item.get("timeout_seconds") or 8),
+                "connect_timeout_seconds": float(item.get("connect_timeout_seconds") or 3),
+                "retry_delay_seconds": float(item.get("retry_delay_seconds") or 0.5),
+                "methods": method_set,
+            })
+            enabled_count += 1
+        if targets:
+            loaded[str(slug)] = targets
+    sys.stderr.write(
+        f"forward-config: loaded path={path} buckets={len(loaded)} "
+        f"targets={enabled_count} skipped={skipped}\n"
+    )
+    return loaded
+
+
+def reload_forward_config(force: bool = False) -> None:
+    global _forward_targets, _forward_cfg_mtime
+    path = FORWARD_CONFIG_PATH
+    try:
+        mtime = path.stat().st_mtime if path.is_file() else None
+    except OSError as exc:
+        sys.stderr.write(f"forward-config: stat failed: {type(exc).__name__}\n")
+        mtime = None
+    with _forward_cfg_lock:
+        if not force and mtime == _forward_cfg_mtime:
+            return
+        try:
+            _forward_targets = _load_forward_config_unlocked()
+            _forward_cfg_mtime = mtime
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"forward-config: load failed: {type(exc).__name__}: {exc}\n")
+            if force:
+                _forward_targets = {}
+                _forward_cfg_mtime = mtime
+
+
+def get_forward_targets(slug: str) -> list[dict[str, Any]]:
+    reload_forward_config(force=False)
+    with _forward_cfg_lock:
+        return list(_forward_targets.get(slug) or [])
+
+
+def async_forward_summary(slug: str) -> str:
+    targets = get_forward_targets(slug)
+    if not targets:
+        return ""
+    hosts = ", ".join(target_host_label(t["url"]) for t in targets)
+    n = len(targets)
+    return f"{n} enabled target{'s' if n != 1 else ''} ({hosts})"
+
+
+def sign_stripe_v1(secret: str, raw_body: bytes, ts: int) -> str:
+    mac = hmac.new(
+        secret.encode("utf-8"),
+        f"{ts}.".encode("utf-8") + raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"t={ts},v1={mac}"
+
+
+def build_forward_payload(record: dict[str, Any]) -> bytes:
+    payload = {
+        "event": "hook.received",
+        "id": record["id"],
+        "bucket": record.get("slug") or "",
+        "method": record.get("method") or "",
+        "path": record.get("path") or "",
+        "raw_query": record.get("query_string") or "",
+        "query": normalize_query(record.get("query") or {}),
+        "body": record.get("body") or "",
+        "received_at": record.get("received_at") or utc_now_str(),
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _http_post_bytes(
+    url: str,
+    raw_body: bytes,
+    headers: dict[str, str],
+    connect_timeout: float,
+    total_timeout: float,
+) -> int:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("url scheme must be http(s)")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("url host required")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    deadline = time.monotonic() + total_timeout
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=connect_timeout
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
+    try:
+        conn.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("forward total timeout")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
+        conn.timeout = remaining
+        hdrs = dict(headers)
+        hdrs.setdefault("Content-Length", str(len(raw_body)))
+        conn.request("POST", path, body=raw_body, headers=hdrs)
+        resp = conn.getresponse()
+        status = resp.status
+        resp.read()
+        return int(status)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _is_retryable(status: int | None, exc: Exception | None) -> bool:
+    if exc is not None:
+        return isinstance(
+            exc,
+            (
+                TimeoutError,
+                socket.timeout,
+                socket.gaierror,
+                ConnectionError,
+                OSError,
+                http.client.HTTPException,
+            ),
+        )
+    return status is not None and status >= 500
+
+
+def update_cb_async_result(cid: str, result: dict[str, Any]) -> None:
+    with _lock:
+        rec = load_cb(cid)
+        if not rec:
+            return
+        arr = list(rec.get("async_forwards") or [])
+        arr.append(result)
+        rec["async_forwards"] = arr
+        path = DATA_DIR / f"{rec['id']}.json"
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=2)
+        tmp.replace(path)
+
+
+def deliver_async_target(record: dict[str, Any], target: dict[str, Any], raw_body: bytes) -> None:
+    cid = record.get("id") or ""
+    slug = record.get("slug") or ""
+    label = target_host_label(target["url"])
+    timeout = float(target.get("timeout_seconds") or 8)
+    connect_timeout = min(float(target.get("connect_timeout_seconds") or 3), timeout)
+    retry_delay = float(target.get("retry_delay_seconds") or 0.5)
+    headers_base = {"Content-Type": "application/json"}
+    last_status: int | None = None
+    last_error = ""
+    attempts = 0
+    t0 = time.monotonic()
+    for attempt in (1, 2):
+        attempts = attempt
+        ts = int(time.time())
+        headers = dict(headers_base)
+        headers[target["signature_header"]] = sign_stripe_v1(target["secret"], raw_body, ts)
+        try:
+            last_status = _http_post_bytes(
+                target["url"], raw_body, headers, connect_timeout, timeout
+            )
+            last_error = ""
+            if last_status < 500:
+                break
+            if attempt == 1 and _is_retryable(last_status, None):
+                sys.stderr.write(
+                    f"async-forward: bucket={slug} id={cid} target={label} "
+                    f"status={last_status} attempt={attempt} retrying\n"
+                )
+                time.sleep(retry_delay)
+                continue
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_status = None
+            last_error = type(exc).__name__
+            if attempt == 1 and _is_retryable(None, exc):
+                sys.stderr.write(
+                    f"async-forward: bucket={slug} id={cid} target={label} "
+                    f"error={last_error} attempt={attempt} retrying\n"
+                )
+                time.sleep(retry_delay)
+                continue
+            break
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    if last_error:
+        sys.stderr.write(
+            f"async-forward: bucket={slug} id={cid} target={label} "
+            f"error={last_error} attempt={attempts} elapsed_ms={elapsed_ms}\n"
+        )
+    else:
+        sys.stderr.write(
+            f"async-forward: bucket={slug} id={cid} target={label} "
+            f"status={last_status} attempt={attempts} elapsed_ms={elapsed_ms}\n"
+        )
+    update_cb_async_result(cid, {
+        "target": label,
+        "status": last_status,
+        "error": last_error or None,
+        "attempts": attempts,
+        "elapsed_ms": elapsed_ms,
+    })
+
+
+def schedule_async_forwards(record: dict[str, Any]) -> None:
+    slug = record.get("slug") or ""
+    method = (record.get("method") or "").upper()
+    targets = []
+    for target in get_forward_targets(slug):
+        methods = target.get("methods")
+        if methods and method not in methods:
+            continue
+        targets.append(target)
+    if not targets:
+        return
+    raw_body = build_forward_payload(record)
+    for target in targets:
+        _forward_pool.submit(deliver_async_target, record, target, raw_body)
+
+
 def render_layout(title: str, body: str) -> str:
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>{html_escape(title)}</title>
@@ -361,6 +757,20 @@ def render_admin_list(buckets: list[dict], flash: str = "") -> str:
     return render_layout("Admin — Buckets", body)
 
 
+def _async_status_cell(rec: dict) -> str:
+    items = rec.get("async_forwards") or []
+    if not items:
+        return ""
+    parts = []
+    for it in items:
+        label = it.get("target") or "target"
+        if it.get("error"):
+            parts.append(f"{label}:{it.get('error')}")
+        else:
+            parts.append(f"{label}:{it.get('status')}")
+    return ", ".join(parts)
+
+
 def render_bucket_detail(bucket: dict, items: list[dict], flash: str = "") -> str:
     slug = bucket.get("slug", "")
     fwd = bucket.get("forward_url") or ""
@@ -375,7 +785,7 @@ def render_bucket_detail(bucket: dict, items: list[dict], flash: str = "") -> st
             f"<td>{html_escape(it.get('path',''))}</td>"
             f"<td>{html_escape(it.get('query_string') or '')}</td>"
             f"<td>{it.get('body_size', 0)}</td>"
-            f"<td>{html_escape(str(it.get('forward_status') or ''))}</td>"
+            f"<td>{html_escape(str(it.get('forward_status') or '') or _async_status_cell(it))}</td>"
             "</tr>"
         )
     body_rows = "\n".join(rows) or "<tr><td colspan='7'>No callbacks for this bucket.</td></tr>"
@@ -385,6 +795,7 @@ def render_bucket_detail(bucket: dict, items: list[dict], flash: str = "") -> st
 {flash_html}
 <p class="meta">Ingest: <code>/hook/{html_escape(slug)}</code>
  · name: {html_escape(bucket.get('name') or '—')}</p>
+<p class="meta">Async signed webhook forwarders: {html_escape(async_forward_summary(slug) or 'none')}</p>
 <div class="card">
 <h2>Forwarding (sync reverse-proxy)</h2>
 <form class="inline" method="post" action="/admin/buckets/{html_escape(bucket['id'])}/forward">
@@ -418,7 +829,8 @@ def render_callback_detail(bucket: dict, rec: dict) -> str:
 <p><a href="/admin/buckets/{html_escape(bucket['id'])}">← Bucket</a></p>
 <h1>Callback <code>{html_escape(rec['id'])}</code></h1>
 <p class="meta">{html_escape(rec.get('received_at',''))} · {html_escape(rec.get('method',''))} {html_escape(rec.get('path',''))}
- · forward_status={html_escape(str(rec.get('forward_status') or '—'))}</p>
+ · forward_status={html_escape(str(rec.get('forward_status') or '—'))}
+ · async_forwards={html_escape(_async_status_cell(rec) or '—')}</p>
 <h2>Query</h2>
 <p><code>{html_escape(rec.get('query_string') or '(none)')}</code></p>
 <table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>{qs_rows}</tbody></table>
@@ -431,10 +843,26 @@ def render_callback_detail(bucket: dict, rec: dict) -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "hookbucket/1.0"
+    server_version = "hookbucket/1.1"
 
     def log_message(self, fmt: str, *args) -> None:
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        try:
+            msg = fmt % args
+        except Exception:
+            msg = fmt
+        msg = redact_query_in_text(msg)
+        sys.stderr.write("%s - %s\n" % (self.address_string(), msg))
+
+    def log_request(self, code: Any = "-", size: Any = "-") -> None:
+        line = self.requestline
+        try:
+            parts = line.split(" ")
+            if len(parts) >= 2:
+                parts[1] = redact_url_or_path(parts[1])
+                line = " ".join(parts)
+        except Exception:
+            line = redact_url_or_path(line)
+        self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def client_ip(self) -> str:
         xri = self.headers.get("X-Real-IP")
@@ -644,14 +1072,26 @@ class Handler(BaseHTTPRequestHandler):
             "remote_addr": self.client_ip(),
         }
 
+        def _persist_and_schedule() -> None:
+            with _lock:
+                save_cb(record)
+            schedule_async_forwards(dict(record))
+
         forward_url = (bucket.get("forward_url") or "").strip()
         if forward_url:
+            _persist_and_schedule()
             status, resp_headers, resp_body = forward_request(self.command, forward_url, headers, raw)
             record["forward_url"] = forward_url
             record["forward_status"] = status
             with _lock:
-                save_cb(record)
-            # pass through selected upstream headers
+                rec = load_cb(cid) or record
+                rec["forward_url"] = forward_url
+                rec["forward_status"] = status
+                rec_path = DATA_DIR / f"{cid}.json"
+                tmp = rec_path.with_suffix(rec_path.suffix + ".tmp")
+                with tmp.open("w", encoding="utf-8") as f:
+                    json.dump(rec, f, ensure_ascii=False, indent=2)
+                tmp.replace(rec_path)
             extra = {}
             ct = resp_headers.get("Content-Type") or resp_headers.get("content-type")
             if ct:
@@ -659,8 +1099,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, resp_body, extra.get("Content-Type", "application/octet-stream"), extra)
             return
 
-        with _lock:
-            save_cb(record)
+        _persist_and_schedule()
         payload = json.dumps({"ok": True, "id": cid, "slug": slug, "view": f"/admin/buckets/{bucket['id']}/c/{cid}"}, ensure_ascii=False).encode()
         self._send(200, payload, "application/json; charset=utf-8")
 
@@ -716,6 +1155,7 @@ def cleaner_loop() -> None:
 def main() -> None:
     ensure_dirs()
     load_bans()
+    reload_forward_config(force=True)
     if not VIEW_PASS:
         print("WARNING: WH_VIEW_PASS empty", flush=True)
     with _lock:
@@ -733,10 +1173,14 @@ def main() -> None:
     signal.signal(signal.SIGINT, _stop_handler)
     print(
         f"hookbucket on {HOST}:{PORT} data={DATA_DIR} "
-        f"retention={RETENTION_DAYS}d ban={BAN_THRESHOLD}/{BAN_MINUTES}m",
+        f"retention={RETENTION_DAYS}d ban={BAN_THRESHOLD}/{BAN_MINUTES}m "
+        f"forward_config={FORWARD_CONFIG_PATH}",
         flush=True,
     )
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    finally:
+        _forward_pool.shutdown(wait=False)
 
 
 if __name__ == "__main__":
